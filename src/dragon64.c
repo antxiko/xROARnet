@@ -25,7 +25,9 @@
  *  into thinking it is present.
  */
 
+#include "events.h"
 #include "mos6551.h"
+#include "vmodem.h"
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
@@ -39,7 +41,17 @@ struct machine_dragon64 {
 	struct rombank *rom;
 
 	struct MOS6551 *ACIA;
+
+	// Virtual modem bridging the ACIA to a TCP socket.
+	struct vmodem *vmodem;
+	struct event vmodem_pump_event;
 };
+
+static void dragon64_acia_tx(void *sptr, uint8_t b);
+static void dragon64_acia_irq(void *sptr, _Bool level);
+static void dragon64_vmodem_rx(void *sptr, uint8_t b);
+static void dragon64_vmodem_dcd(void *sptr, _Bool carrier);
+static void dragon64_vmodem_pump(void *sptr);
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
@@ -107,6 +119,9 @@ static void dragon64_initialise(struct part *p, void *options) {
 
 	// ACIA
 	part_add_component(p, part_create("MOS6551", NULL), "ACIA");
+
+	// Virtual modem (silently does nothing if compiled out).
+	mdp->vmodem = vmodem_open();
 }
 
 static _Bool dragon64_finish(struct part *p) {
@@ -173,11 +188,33 @@ static _Bool dragon64_finish(struct part *p) {
 	md->VDG->is_dragon32 = 0;
 	md->VDG->is_coco = 0;
 
+	// Wire ACIA outputs (TX byte, IRQ line)
+	mdp->ACIA->signal_tx  = DELEGATE_AS1(void, uint8, dragon64_acia_tx,  mdp);
+	mdp->ACIA->signal_irq = DELEGATE_AS1(void, bool,  dragon64_acia_irq, mdp);
+
+	// Wire vmodem outputs (RX byte, DCD) and start pump event.
+	if (mdp->vmodem) {
+		vmodem_set_rx_delegate(mdp->vmodem,
+		    DELEGATE_AS1(void, uint8, dragon64_vmodem_rx, mdp));
+		vmodem_set_dcd_delegate(mdp->vmodem,
+		    DELEGATE_AS1(void, bool,  dragon64_vmodem_dcd, mdp));
+		mos6551_set_dsr(mdp->ACIA, 1);  // modem is "powered on"
+		event_init(&mdp->vmodem_pump_event, MACHINE_EVENT_LIST,
+		           DELEGATE_AS0(void, dragon64_vmodem_pump, mdp));
+		// Pump every ms.  Plenty fast for 9600+ baud BBS traffic.
+		event_queue_dt(&mdp->vmodem_pump_event, EVENT_MS(1));
+	}
+
 	return 1;
 }
 
 static void dragon64_free(struct part *p) {
 	struct machine_dragon64 *mdp = (struct machine_dragon64 *)p;
+	if (mdp->vmodem) {
+		event_dequeue(&mdp->vmodem_pump_event);
+		vmodem_close(mdp->vmodem);
+		mdp->vmodem = NULL;
+	}
 	dragon_free_common(p);
 	rombank_free(mdp->ROM1);
 	rombank_free(mdp->ROM0);
@@ -225,6 +262,10 @@ static void dragon64_reset(struct machine *m, _Bool hard) {
 	struct machine_dragon64 *mdp = (struct machine_dragon64 *)m;
 	dragon_reset(m, hard);
 	mos6551_reset(mdp->ACIA);
+	if (mdp->vmodem) {
+		vmodem_reset(mdp->vmodem);
+		mos6551_set_dsr(mdp->ACIA, 1);
+	}
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -288,4 +329,38 @@ static void dragon64_pia1b_data_postwrite(void *sptr) {
 		keyboard_set_chord_mode(md->keyboard.interface, keyboard_chord_mode_dragon_64k_basic);
 	}
 	pia1b_data_postwrite(sptr);
+}
+
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+// ACIA <-> vmodem glue.
+
+static void dragon64_acia_tx(void *sptr, uint8_t b) {
+	struct machine_dragon64 *mdp = sptr;
+	if (mdp->vmodem) {
+		vmodem_tx_byte(mdp->vmodem, b);
+	}
+}
+
+static void dragon64_acia_irq(void *sptr, _Bool level) {
+	struct machine_dragon64 *mdp = sptr;
+	struct machine_dragon_common *md = &mdp->machine_dragon;
+	md->aux_firq = level;
+}
+
+static void dragon64_vmodem_rx(void *sptr, uint8_t b) {
+	struct machine_dragon64 *mdp = sptr;
+	mos6551_receive_byte(mdp->ACIA, b);
+}
+
+static void dragon64_vmodem_dcd(void *sptr, _Bool carrier) {
+	struct machine_dragon64 *mdp = sptr;
+	mos6551_set_dcd(mdp->ACIA, carrier);
+}
+
+static void dragon64_vmodem_pump(void *sptr) {
+	struct machine_dragon64 *mdp = sptr;
+	if (mdp->vmodem) {
+		vmodem_pump(mdp->vmodem);
+	}
+	event_queue_dt(&mdp->vmodem_pump_event, EVENT_MS(1));
 }

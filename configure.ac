@@ -163,6 +163,9 @@ AC_ARG_WITH([libpng],
 AC_ARG_ENABLE([becker],
 	AS_HELP_STRING([--disable-becker], [don't include Becker port support]) )
 
+AC_ARG_ENABLE([vmodem],
+	AS_HELP_STRING([--disable-vmodem], [don't include virtual TCP modem support]) )
+
 AC_ARG_ENABLE([traps],
 	AS_HELP_STRING([--disable-traps], [don't include trap support]) )
 
@@ -792,6 +795,11 @@ AM_COND_IF([TRE], [AC_DEFINE([HAVE_TRE], 1, [TRE])])
 
 AM_CONDITIONAL([BECKER], [test "x$enable_becker" != "xno"])
 AM_COND_IF([BECKER], [AC_DEFINE([WANT_BECKER], 1, [Becker port])])
+
+### Virtual modem (TCP bridge for Dragon 64 ACIA)
+
+AM_CONDITIONAL([VMODEM], [test "x$enable_vmodem" != "xno"])
+AM_COND_IF([VMODEM], [AC_DEFINE([WANT_VMODEM], 1, [Virtual TCP modem])])
 
 ### Traps (user-configurable breakpoints + actions)
 

@@ -126,6 +126,9 @@ struct machine_dragon_common {
 	_Bool unexpanded_dragon32;
 	_Bool relaxed_pia0_decode;
 	_Bool relaxed_pia1_decode;
+
+	// Auxiliary FIRQ source (Dragon 64 ACIA, etc.).  ORed into FIRQ.
+	_Bool aux_firq;
 };
 
 #define DRAGON_SER_RAM      (2)
@@ -1302,7 +1305,7 @@ static void cpu_cycle(void *sptr, int ncycles, _Bool RnW, uint16_t A) {
 	if (ncycles && !md->clock_inhibit) {
 		advance_clock(md, ncycles);
 		MC6809_IRQ_SET(md->CPU, md->PIA0->a.irq || md->PIA0->b.irq);
-		MC6809_FIRQ_SET(md->CPU, md->PIA1->a.irq || md->PIA1->b.irq);
+		MC6809_FIRQ_SET(md->CPU, md->PIA1->a.irq || md->PIA1->b.irq || md->aux_firq);
 	}
 
 	unsigned Zrow = md->SAM->Zrow;

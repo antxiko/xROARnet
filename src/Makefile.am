@@ -21,6 +21,7 @@ xroar_SOURCES = \
 	auto_kbd.c auto_kbd.h \
 	ay891x.c ay891x.h \
 	becker.c becker.h \
+	vmodem.c vmodem.h \
 	blockdev.c blockdev.h \
 	breakpoint.c breakpoint.h \
 	cart.c cart.h \
