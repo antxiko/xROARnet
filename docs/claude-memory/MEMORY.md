@@ -1,0 +1,5 @@
+- [User: Antxiko](user_antxiko.md) — Dragon 64 / retro enthusiast on Apple Silicon w/ Intel Homebrew
+- [Project: xROARnet](project_xroarnet.md) — XRoar fork that bridges Dragon 64 ACIA to TCP via virtual modem
+- [Build environment quirks](feedback_build_env.md) — x86_64 Rosetta builds, makeinfo skip, --without-x
+- [Repo + ROM locations](reference_paths.md) — github URLs, rompath, archive.org sources
+- [Resume point — OS-9 boot](project_resume.md) — where we left off Friday
