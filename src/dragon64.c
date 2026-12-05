@@ -21,8 +21,9 @@
  *  This machine is basically the same as the Dragon 32, but includes 64K RAM
  *  by default, an extra BASIC ROM and an ACIA for serial comms.
  *
- *  The ACIA is not emulated beyond some status registers to fool the ROM code
- *  into thinking it is present.
+ *  The ACIA has a minimal emulation.  If XRoar is built with the virtual
+ *  modem, the ACIA serial line connects to it: "ATD host:port" opens a TCP
+ *  connection.  The ACIA IRQ output connects to the CPU IRQ line.
  */
 
 #include "events.h"
@@ -42,16 +43,13 @@ struct machine_dragon64 {
 
 	struct MOS6551 *ACIA;
 
-	// Virtual modem bridging the ACIA to a TCP socket.
+#ifdef WANT_VMODEM
+	// Virtual modem on the ACIA serial line
 	struct vmodem *vmodem;
-	struct event vmodem_pump_event;
+	struct event vmodem_event;
+	_Bool vmodem_dtr;
+#endif
 };
-
-static void dragon64_acia_tx(void *sptr, uint8_t b);
-static void dragon64_acia_irq(void *sptr, _Bool level);
-static void dragon64_vmodem_rx(void *sptr, uint8_t b);
-static void dragon64_vmodem_dcd(void *sptr, _Bool carrier);
-static void dragon64_vmodem_pump(void *sptr);
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
@@ -63,6 +61,13 @@ static _Bool dragon64_read_byte(struct machine_dragon_common *, unsigned A);
 static _Bool dragon64_write_byte(struct machine_dragon_common *, unsigned A);
 
 static void dragon64_pia1b_data_postwrite(void *);
+
+static void dragon64_acia_irq(void *, _Bool);
+#ifdef WANT_VMODEM
+static void dragon64_acia_tx(void *, uint8_t);
+static void dragon64_vmodem_dcd(void *, _Bool);
+static void dragon64_vmodem_event(void *);
+#endif
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
@@ -119,9 +124,6 @@ static void dragon64_initialise(struct part *p, void *options) {
 
 	// ACIA
 	part_add_component(p, part_create("MOS6551", NULL), "ACIA");
-
-	// Virtual modem (silently does nothing if compiled out).
-	mdp->vmodem = vmodem_open();
 }
 
 static _Bool dragon64_finish(struct part *p) {
@@ -188,33 +190,36 @@ static _Bool dragon64_finish(struct part *p) {
 	md->VDG->is_dragon32 = 0;
 	md->VDG->is_coco = 0;
 
-	// Wire ACIA outputs (TX byte, IRQ line)
-	mdp->ACIA->signal_tx  = DELEGATE_AS1(void, uint8, dragon64_acia_tx,  mdp);
-	mdp->ACIA->signal_irq = DELEGATE_AS1(void, bool,  dragon64_acia_irq, mdp);
+	// ACIA IRQ output to CPU IRQ
+	mdp->ACIA->signal_irq = DELEGATE_AS1(void, bool, dragon64_acia_irq, mdp);
+	md->aux_irq = mdp->ACIA->IRQ;
 
-	// Wire vmodem outputs (RX byte, DCD) and start pump event.
-	if (mdp->vmodem) {
-		vmodem_set_rx_delegate(mdp->vmodem,
-		    DELEGATE_AS1(void, uint8, dragon64_vmodem_rx, mdp));
-		vmodem_set_dcd_delegate(mdp->vmodem,
-		    DELEGATE_AS1(void, bool,  dragon64_vmodem_dcd, mdp));
-		mos6551_set_dsr(mdp->ACIA, 1);  // modem is "powered on"
-		event_init(&mdp->vmodem_pump_event, MACHINE_EVENT_LIST,
-		           DELEGATE_AS0(void, dragon64_vmodem_pump, mdp));
-		// Pump every ms.  Plenty fast for 9600+ baud BBS traffic.
-		event_queue_dt(&mdp->vmodem_pump_event, EVENT_MS(1));
-	}
+#ifdef WANT_VMODEM
+	// Virtual modem on the ACIA serial line.  The modem is always ready
+	// (/DSR); /DCD follows the modem DCD output (see vmodem.c).
+	mdp->vmodem = vmodem_new();
+	vmodem_set_dcd_delegate(mdp->vmodem, DELEGATE_AS1(void, bool, dragon64_vmodem_dcd, mdp));
+	mdp->ACIA->signal_tx = DELEGATE_AS1(void, uint8, dragon64_acia_tx, mdp);
+	mdp->ACIA->status_reg &= ~(MOS6551_ST_DSR | MOS6551_ST_DCD);
+	if (!vmodem_dcd(mdp->vmodem))
+		mdp->ACIA->status_reg |= MOS6551_ST_DCD;
+	mdp->vmodem_dtr = MOS6551_DTR(mdp->ACIA);
+	event_init(&mdp->vmodem_event, MACHINE_EVENT_LIST, DELEGATE_AS0(void, dragon64_vmodem_event, mdp));
+	event_queue_dt(&mdp->vmodem_event, EVENT_MS(1));
+#endif
 
 	return 1;
 }
 
 static void dragon64_free(struct part *p) {
 	struct machine_dragon64 *mdp = (struct machine_dragon64 *)p;
+#ifdef WANT_VMODEM
 	if (mdp->vmodem) {
-		event_dequeue(&mdp->vmodem_pump_event);
-		vmodem_close(mdp->vmodem);
+		event_dequeue(&mdp->vmodem_event);
+		vmodem_free(mdp->vmodem);
 		mdp->vmodem = NULL;
 	}
+#endif
 	dragon_free_common(p);
 	rombank_free(mdp->ROM1);
 	rombank_free(mdp->ROM0);
@@ -262,10 +267,12 @@ static void dragon64_reset(struct machine *m, _Bool hard) {
 	struct machine_dragon64 *mdp = (struct machine_dragon64 *)m;
 	dragon_reset(m, hard);
 	mos6551_reset(mdp->ACIA);
-	if (mdp->vmodem) {
+#ifdef WANT_VMODEM
+	if (hard) {
 		vmodem_reset(mdp->vmodem);
-		mos6551_set_dsr(mdp->ACIA, 1);
 	}
+	mdp->vmodem_dtr = MOS6551_DTR(mdp->ACIA);
+#endif
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -332,24 +339,19 @@ static void dragon64_pia1b_data_postwrite(void *sptr) {
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-// ACIA <-> vmodem glue.
 
-static void dragon64_acia_tx(void *sptr, uint8_t b) {
-	struct machine_dragon64 *mdp = sptr;
-	if (mdp->vmodem) {
-		vmodem_tx_byte(mdp->vmodem, b);
-	}
-}
+// ACIA and virtual modem glue
 
 static void dragon64_acia_irq(void *sptr, _Bool level) {
 	struct machine_dragon64 *mdp = sptr;
-	struct machine_dragon_common *md = &mdp->machine_dragon;
-	md->aux_firq = level;
+	mdp->machine_dragon.aux_irq = level;
 }
 
-static void dragon64_vmodem_rx(void *sptr, uint8_t b) {
+#ifdef WANT_VMODEM
+
+static void dragon64_acia_tx(void *sptr, uint8_t b) {
 	struct machine_dragon64 *mdp = sptr;
-	mos6551_receive_byte(mdp->ACIA, b);
+	vmodem_tx_byte(mdp->vmodem, b);
 }
 
 static void dragon64_vmodem_dcd(void *sptr, _Bool carrier) {
@@ -357,10 +359,35 @@ static void dragon64_vmodem_dcd(void *sptr, _Bool carrier) {
 	mos6551_set_dcd(mdp->ACIA, carrier);
 }
 
-static void dragon64_vmodem_pump(void *sptr) {
+// Runs once per character time at the selected baud rate.  Polls the network
+// and moves one byte to the ACIA receiver, but only when the previous byte
+// was read: this acts as flow control, so no data is lost.
+
+static void dragon64_vmodem_event(void *sptr) {
 	struct machine_dragon64 *mdp = sptr;
-	if (mdp->vmodem) {
-		vmodem_pump(mdp->vmodem);
+	struct MOS6551 *acia = mdp->ACIA;
+
+	// Keep CPU IRQ input in step with the ACIA (e.g., after snapshot load)
+	mdp->machine_dragon.aux_irq = acia->IRQ;
+
+	_Bool dtr = MOS6551_DTR(acia);
+	if (mdp->vmodem_dtr && !dtr) {
+		vmodem_dtr_drop(mdp->vmodem);
 	}
-	event_queue_dt(&mdp->vmodem_pump_event, EVENT_MS(1));
+	mdp->vmodem_dtr = dtr;
+
+	vmodem_poll(mdp->vmodem);
+
+	if (dtr && !MOS6551_RDRF(acia)) {
+		int b = vmodem_rx_byte(mdp->vmodem);
+		if (b >= 0) {
+			mos6551_receive_byte(acia, (uint8_t)b);
+		}
+	}
+
+	// About 10 bits per character
+	unsigned baud = mos6551_baud(acia);
+	event_queue_dt(&mdp->vmodem_event, EVENT_TICK_RATE * 10 / baud);
 }
+
+#endif

@@ -12,9 +12,9 @@ Upstream: <https://github.com/stahta01/xroar> (mirror of Ciaran Anscomb's XRoar)
 | File | What it does |
 |------|--------------|
 | [src/mos6551.c](src/mos6551.c), [src/mos6551.h](src/mos6551.h) | The stock 6551 was a stub that only fooled the Dragon 64 ROM probe. Replaced with a working ACIA: TX/RX paths, RDRF / TDRE / DCD / DSR status bits, IRQ generation, and `signal_tx` / `signal_irq` delegates so external devices can drive the line. |
-| [src/vmodem.c](src/vmodem.c), [src/vmodem.h](src/vmodem.h) | Virtual Hayes modem. Parses `AT` commands (`ATD`, `ATDT`, `ATH`, `ATZ`, `ATE`, `ATQ`, `ATV`, `ATI`), opens a TCP socket on dial, shovels bytes both ways while online. Handles `+++` escape and minimal Telnet IAC negotiation so port-23 BBSes work. |
-| [src/dragon64.c](src/dragon64.c) | Instantiates the modem alongside the ACIA, wires TX/RX/IRQ/DCD delegates, schedules a 1 ms pump event for socket I/O. |
-| [src/dragon.c](src/dragon.c) | Adds `aux_firq` to `machine_dragon_common` and ORs it into the FIRQ_SET line so the ACIA can interrupt the 6809. |
+| [src/vmodem.c](src/vmodem.c), [src/vmodem.h](src/vmodem.h) | Virtual Hayes modem. Parses `AT` commands (`ATD`, `ATDT`, `ATH`, `ATO`, `ATZ`, `ATE`, `ATQ`, `ATV`, `ATI`, `ATS`, `AT&C`, `AT&D`, `AT&K`, `AT&F`), opens a TCP socket on dial, and moves bytes both ways while online. Handles the `+++` escape and Telnet negotiation, so port-23 BBSes work. |
+| [src/dragon64.c](src/dragon64.c) | Instantiates the modem alongside the ACIA, wires TX/RX/IRQ/DCD delegates, and schedules a pump event once per character time at the selected baud rate. The pump gives a byte to the ACIA only when DTR is on and the previous byte was read, so no data is lost. |
+| [src/dragon.c](src/dragon.c) | Adds `aux_irq` to `machine_dragon_common` and ORs it into the IRQ line, so the ACIA can interrupt the 6809. On the Dragon 64 the ACIA IRQ output goes to the CPU IRQ (as in MAME); OS-9 expects an IRQ. |
 | [configure.ac](configure.ac), [src/Makefile.am](src/Makefile.am) | `--enable-vmodem` (default on), `WANT_VMODEM` define. |
 
 ## How it fits together
@@ -25,7 +25,7 @@ Upstream: <https://github.com/stahta01/xroar> (mirror of Ciaran Anscomb's XRoar)
         │                      ┌──── MOS6551 ACIA ────┐
         │                      │  status / RX FIFO    │
         │                      │  TX byte ──delegate──┼──► vmodem_tx_byte()
-        │                      │  IRQ line ─delegate──┼──► dragon64_acia_irq() ──► aux_firq ──► FIRQ_SET
+        │                      │  IRQ line ─delegate──┼──► dragon64_acia_irq() ──► aux_irq ──► IRQ_SET
         │                      └──────────────────────┘
         │                                ▲
         │                                │ mos6551_receive_byte()
@@ -38,9 +38,9 @@ Upstream: <https://github.com/stahta01/xroar> (mirror of Ciaran Anscomb's XRoar)
                                │ TCP socket ───────────┼──► internet
                                └───────────────────────┘
                                          ▲
-                                         │ event_queue_dt(EVENT_MS(1))
+                                         │ event_queue_dt(one character time)
                                          │
-                              dragon64_vmodem_pump()
+                              dragon64_vmodem_event()
 ```
 
 ## Build (macOS, Apple Silicon, Intel-Homebrew)
@@ -106,15 +106,23 @@ ATDT host:port<CR> → opens TCP, returns CONNECT, raises /DCD
 +++             → (1 s guard times) returns OK and enters online-command mode
 ATO<CR>         → resume online
 ATH<CR>         → hang up, drops /DCD, returns OK
+AT&C1<CR>       → DCD follows the carrier (default &C0: DCD always on)
+AT&D2<CR>       → hang up when DTR drops (&D0 ignore, the default; &D1 command mode)
+AT&K4<CR>       → obey XON/XOFF from the computer (default &K0: no flow control)
 ```
+
+OS-9 drivers send XOFF when their receive queue fills. If the program on the
+Dragon cannot keep up with 9600 baud (for example, a terminal on the CoHR
+hi-res screen), use `AT&K4`.
 
 Port 23 auto-enables the Telnet IAC filter, which silently refuses every
 DO/WILL the server sends so plain text data flows through cleanly.
 
 ## Roadmap / known limitations
 
-- [ ] Confirm OS-9 boot path on the supplied `os9.dsk` (the `BOOT` step).
-- [ ] Map an OS-9 telnet client to the ACIA (`/T1` device descriptor).
+- [x] NitrOS-9 Level 1 `/T1` works with the modem (interrupt driven). The
+      NitrOS-9 side (a fixed `sc6551dragon` driver, a `/T1` descriptor and the
+      `dterm` terminal) is in nitros9project/nitros9#535.
 - [ ] Optional: real ATA (auto-answer) by listening on a TCP port — would let a
       remote machine "dial in" to the running emulator.
 - [ ] Optional: CLI flags `-vmodem-listen-port`, `-vmodem-disable`. Currently

@@ -261,6 +261,7 @@ AM_COND_IF([WASM], [
 		test -z "$enable_trace" && enable_trace=no
 		test -z "$enable_ao_null" && enable_ao_null=no
 		test -z "$enable_becker" && enable_becker=no
+		test -z "$enable_vmodem" && enable_vmodem=no
 		test -z "$enable_traps" && enable_traps=no
 		test -z "$enable_gdb_target" && enable_gdb_target=no
 		test -z "$with_x" && with_x=no
