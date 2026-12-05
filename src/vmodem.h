@@ -1,23 +1,27 @@
-/** \file
+/* Virtual Hayes-compatible modem with TCP bridge.
  *
- *  \brief Virtual Hayes-compatible modem with TCP bridge.
+ * Copyright 2026 XRoar contributors
  *
- *  \copyright Copyright 2026 XRoar contributors
+ * Based on the xROARnet work by Antxiko.
  *
- *  \licenseblock This file is part of XRoar, a Dragon/Tandy CoCo emulator.
+ * This file is part of XRoar, a Dragon/Tandy CoCo emulator.
  *
- *  XRoar is free software; you can redistribute it and/or modify it under the
- *  terms of the GNU General Public License as published by the Free Software
- *  Foundation, either version 3 of the License, or (at your option) any later
- *  version.
+ * XRoar is free software; you can redistribute it and/or modify it under the
+ * terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
  *
- *  See COPYING.GPL for redistribution conditions.
+ * See COPYING.GPL for redistribution conditions.
+ */
+
+/* The modem sits on the serial line of an ACIA.  In command mode it parses
+ * AT commands.  "ATD host:port" opens a TCP connection and enters online
+ * mode, where bytes pass both ways.  "+++" with guard times returns to
+ * command mode.
  *
- *  \endlicenseblock
- *
- *  Sits on the host side of an emulated UART (e.g. the Dragon 64 6551 ACIA).
- *  Accepts bytes from the DTE, parses Hayes "AT" commands in command mode,
- *  opens a TCP socket on ATDT/ATD, and shovels bytes both ways while online.
+ * Bytes for the computer (responses and network data) wait in a queue.  The
+ * machine takes them one at a time with vmodem_rx_byte(), at the pace of the
+ * selected baud rate.
  */
 
 #ifndef XROAR_VMODEM_H_
@@ -27,49 +31,28 @@
 
 #include "delegate.h"
 
-#define VMODEM_DEFAULT_HOST ""
-#define VMODEM_DEFAULT_PORT ""
-
 struct vmodem;
 
-#ifdef WANT_VMODEM
+struct vmodem *vmodem_new(void);
+void vmodem_free(struct vmodem *);
+void vmodem_reset(struct vmodem *);
 
-// Construct a virtual modem.  Returns NULL on failure.  Caller must
-// install RX byte and DCD delegates before driving it.
-struct vmodem *vmodem_open(void);
+// Byte from computer to modem.
+void vmodem_tx_byte(struct vmodem *, uint8_t b);
 
-void vmodem_close(struct vmodem *m);
-void vmodem_reset(struct vmodem *m);
+// Poll the network connection and the escape guard time.  Call often.
+void vmodem_poll(struct vmodem *);
 
-// Byte from DTE -> modem (CPU wrote ACIA TX register).
-void vmodem_tx_byte(struct vmodem *m, uint8_t b);
+// Next byte from modem to computer, or -1 if none is waiting.
+int vmodem_rx_byte(struct vmodem *);
 
-// Periodic poll: pump TCP socket -> RX delegate.  Call frequently
-// (e.g. from a millisecond-cadence event).  Returns number of bytes
-// pushed up.
-int vmodem_pump(struct vmodem *m);
+// Computer dropped DTR.  &D0 (default): no action.  &D1: online command
+// mode.  &D2: hang up.
+void vmodem_dtr_drop(struct vmodem *);
 
-// Install callback for delivering byte from modem -> DTE (= push into
-// ACIA RX register).
-void vmodem_set_rx_delegate(struct vmodem *m, DELEGATE_T1(void, uint8) d);
-
-// Install callback for /DCD line changes (true = carrier present).
-void vmodem_set_dcd_delegate(struct vmodem *m, DELEGATE_T1(void, bool) d);
-
-#else  // !WANT_VMODEM - inline no-op stubs
-
-inline struct vmodem *vmodem_open(void) { return NULL; }
-inline void vmodem_close(struct vmodem *m) { (void)m; }
-inline void vmodem_reset(struct vmodem *m) { (void)m; }
-inline void vmodem_tx_byte(struct vmodem *m, uint8_t b) { (void)m; (void)b; }
-inline int vmodem_pump(struct vmodem *m) { (void)m; return 0; }
-inline void vmodem_set_rx_delegate(struct vmodem *m, DELEGATE_T1(void, uint8) d) {
-	(void)m; (void)d;
-}
-inline void vmodem_set_dcd_delegate(struct vmodem *m, DELEGATE_T1(void, bool) d) {
-	(void)m; (void)d;
-}
-
-#endif
+// Carrier detect changes (true = DCD on).  With &C0 (default) DCD is always
+// on; with &C1 it is on while connected.
+void vmodem_set_dcd_delegate(struct vmodem *, DELEGATE_T1(void, bool));
+bool vmodem_dcd(struct vmodem *);
 
 #endif
