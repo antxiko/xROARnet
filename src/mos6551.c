@@ -2,7 +2,7 @@
  *
  *  \brief MOS 6551 Asynchronous Communication Interface Adapter.
  *
- *  \copyright Copyright 2024-2026 Ciaran Anscomb
+ *  \copyright Copyright 2024 Ciaran Anscomb
  *
  *  \licenseblock This file is part of XRoar, a Dragon/Tandy CoCo emulator.
  *
@@ -15,6 +15,8 @@
  *
  *  \endlicenseblock
  */
+
+// Minimal functional ACIA.  See mos6551.h.
 
 #include "top-config.h"
 
@@ -33,6 +35,8 @@ static const struct ser_struct ser_struct_mos6551[] = {
 	SER_ID_STRUCT_ELEM(1, struct MOS6551, status_reg),
 	SER_ID_STRUCT_ELEM(2, struct MOS6551, command_reg),
 	SER_ID_STRUCT_ELEM(3, struct MOS6551, control_reg),
+	SER_ID_STRUCT_ELEM(4, struct MOS6551, rx_data),
+	SER_ID_STRUCT_ELEM(5, struct MOS6551, IRQ),
 };
 
 static const struct ser_struct_data mos6551_ser_struct_data = {
@@ -42,8 +46,10 @@ static const struct ser_struct_data mos6551_ser_struct_data = {
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
+// MOS6551 ACIA part creation
+
 static struct part *mos6551_allocate(void);
-static _Bool mos6551_finish(struct part *p);
+static bool mos6551_finish(struct part *p);
 
 static const struct partdb_entry_funcs mos6551_funcs = {
 	.allocate = mos6551_allocate,
@@ -60,76 +66,108 @@ static struct part *mos6551_allocate(void) {
 
 	*acia = (struct MOS6551){0};
 
-	acia->status_reg = MOS6551_ST_TDRE | MOS6551_ST_DCD | MOS6551_ST_DSR;
-	acia->signal_tx  = DELEGATE_DEFAULT1(void, uint8);
+	acia->status_reg = MOS6551_ST_TDRE;
+	acia->signal_tx = DELEGATE_DEFAULT1(void, uint8);
 	acia->signal_irq = DELEGATE_DEFAULT1(void, bool);
 
 	return p;
 }
 
-static _Bool mos6551_finish(struct part *p) {
-	(void)p;
+static bool mos6551_finish(struct part *p) {
+	struct MOS6551 *acia = (struct MOS6551 *)p;
+
+	// No-op
+	(void)acia;
+
 	return 1;
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
-// Recompute IRQ output line based on status & command register enables.
-// On real chip, /IRQ is asserted (low) when an interrupting condition is
-// pending and not masked.  We expose it as active-high to the host machine.
+// Interrupt sources:
+//
+// - Receiver and /DCD, /DSR changes latch the IRQ status bit.  A read of the
+//   status register clears the latch.
+// - The transmitter interrupt is a level: it is active while the transmit data
+//   register is empty and the transmit IRQ is enabled.  Drivers turn the
+//   transmit IRQ off when they have no more data to send.
+//
+// All interrupts need /DTR asserted (command register bit 0).
+
+static bool tx_irq_enabled(struct MOS6551 *acia);
+
+static bool tx_irq_level(struct MOS6551 *acia) {
+	return tx_irq_enabled(acia) && (acia->status_reg & MOS6551_ST_TDRE);
+}
+
 static void update_irq(struct MOS6551 *acia) {
-	_Bool rx_irq_en = !(acia->command_reg & 0x02);   // bit 1 = /IRD
-	uint8_t tx_ic   = (acia->command_reg >> 2) & 0x03; // bits 3:2 = TIC
-	_Bool tx_irq_en = (tx_ic == 0x01);                 // 01 = TX IRQ enabled
-
-	_Bool pending = 0;
-	if (rx_irq_en && (acia->status_reg & MOS6551_ST_RDRF)) pending = 1;
-	if (tx_irq_en && (acia->status_reg & MOS6551_ST_TDRE)) pending = 1;
-	// Modem-status interrupt always enabled when changes latch IRQ bit.
-	if (acia->status_reg & MOS6551_ST_IRQ) pending = 1;
-
-	if (pending) {
-		acia->status_reg |= MOS6551_ST_IRQ;
+	bool irq = MOS6551_DTR(acia) && ((acia->status_reg & MOS6551_ST_IRQ) || tx_irq_level(acia));
+	if (irq != acia->IRQ) {
+		acia->IRQ = irq;
+		DELEGATE_CALL(acia->signal_irq, irq);
 	}
-	DELEGATE_SAFE_CALL(acia->signal_irq, pending);
+}
+
+static void raise_irq(struct MOS6551 *acia) {
+	acia->status_reg |= MOS6551_ST_IRQ;
+	update_irq(acia);
+}
+
+static bool rx_irq_enabled(struct MOS6551 *acia) {
+	return MOS6551_DTR(acia) && !(acia->command_reg & MOS6551_CMD_IRD);
+}
+
+static bool tx_irq_enabled(struct MOS6551 *acia) {
+	return (acia->command_reg & MOS6551_CMD_TIC) == 0x04;
+}
+
+static bool tx_enabled(struct MOS6551 *acia) {
+	return (acia->command_reg & MOS6551_CMD_TIC) != 0;
+}
+
+unsigned mos6551_baud(struct MOS6551 *acia) {
+	static const unsigned rates[16] = {
+		19200, 50, 75, 110, 135, 150, 300, 600,
+		1200, 1800, 2400, 3600, 4800, 7200, 9600, 19200
+	};
+	return rates[acia->control_reg & 0x0f];
 }
 
 void mos6551_reset(struct MOS6551 *acia) {
-	// Programmed reset clears everything except DCD/DSR latches.
-	acia->status_reg = (acia->status_reg & (MOS6551_ST_DCD | MOS6551_ST_DSR))
-	                   | MOS6551_ST_TDRE;
-	// Hardware reset: command register cleared, control register cleared.
+	// W65C51N datasheet says bit 4 of the status register (Transmitter
+	// Data Register Empty) is always set.  Not sure if that's common
+	// across variants, but I think this bit is also something the Dragon
+	// 64 ROM checks for.
+	//
+	// /DCD and /DSR follow external inputs, so keep them.
+	acia->status_reg = (acia->status_reg & (MOS6551_ST_DCD | MOS6551_ST_DSR)) | MOS6551_ST_TDRE;
 	acia->command_reg = 0;
 	acia->control_reg = 0;
-	acia->rx_full = 0;
-	acia->rx_data = 0;
-	DELEGATE_SAFE_CALL(acia->signal_irq, 0);
+	update_irq(acia);
 }
 
 static void mos6551_read(struct MOS6551 *acia, unsigned A, uint8_t *D) {
 	switch (A & 3) {
 	default:
 	case 0:
-		// Receive data register
+		// Receive data
 		*D = acia->rx_data;
-		acia->status_reg &= ~(MOS6551_ST_RDRF | MOS6551_ST_OVR
-		                      | MOS6551_ST_FE | MOS6551_ST_PE);
-		acia->rx_full = 0;
-		// Reading data does NOT by itself clear IRQ on a 6551 -
-		// reading status does.  But we re-evaluate so the line drops
-		// once the latched cause is gone.
-		update_irq(acia);
+		acia->status_reg &= ~(MOS6551_ST_RDRF | MOS6551_ST_OVR | MOS6551_ST_FE | MOS6551_ST_PE);
 		break;
 	case 1:
-		// Status register: read clears the IRQ latch (bit 7).
+		// Status register
 		*D = acia->status_reg;
+		if (MOS6551_DTR(acia) && tx_irq_level(acia))
+			*D |= MOS6551_ST_IRQ;
 		acia->status_reg &= ~MOS6551_ST_IRQ;
-		DELEGATE_SAFE_CALL(acia->signal_irq, 0);
+		update_irq(acia);
 		break;
 	case 2:
+		// Command register
 		*D = acia->command_reg;
 		break;
 	case 3:
+		// Control register
 		*D = acia->control_reg;
 		break;
 	}
@@ -139,31 +177,34 @@ static void mos6551_write(struct MOS6551 *acia, unsigned A, uint8_t *D) {
 	switch (A & 3) {
 	default:
 	case 0:
-		// Transmit data register: ship it and immediately mark TDRE.
-		// We're emulating an infinitely-fast UART; pacing happens in
-		// the consumer if it cares.
-		acia->status_reg |= MOS6551_ST_TDRE;
-		DELEGATE_SAFE_CALL(acia->signal_tx, *D);
-		update_irq(acia);
+		// Transmit data.  Transmission is instantaneous: TDRE stays set.
+		if (tx_enabled(acia)) {
+			DELEGATE_CALL(acia->signal_tx, *D);
+			update_irq(acia);
+		}
 		break;
 	case 1:
-		// Programmed reset: clear bits 4..0 of command register.
-		// (Per WDC datasheet bit 2 stays as-is; we follow the simple rule.)
-		mos6551_reset(acia);
+		// Programmed reset
+		acia->command_reg &= ~0x1f;
+		// NOTE: the W65C51N datasheet claims their part clears
+		// this bit on programmed reset (i.e. _enables_ IRQ).
+		acia->command_reg |= 0x02;
+		acia->status_reg &= ~MOS6551_ST_OVR;
+		update_irq(acia);
 		break;
 	case 2:
+		// Command register
 		acia->command_reg = *D;
 		update_irq(acia);
 		break;
 	case 3:
+		// Control register
 		acia->control_reg = *D;
-		// Programmed reset triggered by writing control? No - that's
-		// the dummy write to status.  Here we just store it.
 		break;
 	}
 }
 
-void mos6551_access(void *sptr, _Bool RnW, unsigned A, uint8_t *D) {
+void mos6551_access(void *sptr, bool RnW, unsigned A, uint8_t *D) {
 	struct MOS6551 *acia = sptr;
 
 	if (RnW) {
@@ -175,37 +216,42 @@ void mos6551_access(void *sptr, _Bool RnW, unsigned A, uint8_t *D) {
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
+// Serial line interface
+
 void mos6551_receive_byte(struct MOS6551 *acia, uint8_t b) {
-	if (acia->rx_full) {
+	if (!MOS6551_DTR(acia)) {
+		// Receiver disabled
+		return;
+	}
+	if (acia->status_reg & MOS6551_ST_RDRF) {
+		// Previous byte not read: overrun.  New byte is lost.
 		acia->status_reg |= MOS6551_ST_OVR;
+		return;
 	}
 	acia->rx_data = b;
-	acia->rx_full = 1;
 	acia->status_reg |= MOS6551_ST_RDRF;
-	update_irq(acia);
+	if (rx_irq_enabled(acia)) {
+		raise_irq(acia);
+	}
 }
 
-static void update_modem_status_change(struct MOS6551 *acia, uint8_t mask, _Bool new_state) {
+static void set_modem_input(struct MOS6551 *acia, uint8_t mask, bool active) {
 	uint8_t old = acia->status_reg & mask;
-	if (new_state) {
-		acia->status_reg |= mask;
-	} else {
+	// Status bits reflect the active-low input: set means inactive.
+	if (active) {
 		acia->status_reg &= ~mask;
+	} else {
+		acia->status_reg |= mask;
 	}
-	if ((acia->status_reg & mask) != old) {
-		// Transition: latch IRQ bit (always reported on modem status
-		// change per W65C51N).
-		acia->status_reg |= MOS6551_ST_IRQ;
-		update_irq(acia);
+	if ((acia->status_reg & mask) != old && rx_irq_enabled(acia)) {
+		raise_irq(acia);
 	}
 }
 
-void mos6551_set_dcd(struct MOS6551 *acia, _Bool carrier) {
-	// In status reg, MOS6551_ST_DCD set means /DCD HIGH = no carrier.
-	// So invert.
-	update_modem_status_change(acia, MOS6551_ST_DCD, !carrier);
+void mos6551_set_dcd(struct MOS6551 *acia, bool carrier) {
+	set_modem_input(acia, MOS6551_ST_DCD, carrier);
 }
 
-void mos6551_set_dsr(struct MOS6551 *acia, _Bool ready) {
-	update_modem_status_change(acia, MOS6551_ST_DSR, !ready);
+void mos6551_set_dsr(struct MOS6551 *acia, bool ready) {
+	set_modem_input(acia, MOS6551_ST_DSR, ready);
 }
